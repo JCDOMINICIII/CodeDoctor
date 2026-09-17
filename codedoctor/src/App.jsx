@@ -2154,17 +2154,12 @@ function App() {
                   <div className="analysis-section">
 
                     <span className="analysis-label">
-                      🩺 NEXT STEP
+                      🩺 ANALYSIS COMPLETE
                     </span>
 
                     <p>
-                      CodeDoctor found an execution
-                      or compiler problem. Click{' '}
-                      <strong>
-                        Debug Code
-                      </strong>{' '}
-                      so the AI can use the actual
-                      error as evidence.
+                      CodeDoctor reproduced the runtime error and used the
+                      actual error output as evidence to identify the problem.
                     </p>
 
                   </div>
