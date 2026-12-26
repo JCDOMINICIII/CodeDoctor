@@ -7,6 +7,9 @@ RUN apt-get update && apt-get install -y \
     npm \
     && rm -rf /var/lib/apt/lists/*
 
+# Restricted account that runs user-submitted code (see executor.py)
+RUN useradd --create-home --shell /usr/sbin/nologin coderunner
+
 WORKDIR /app
 
 COPY requirements.txt .
