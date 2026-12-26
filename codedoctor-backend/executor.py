@@ -6,6 +6,87 @@ import shutil
 
 
 # ==========================================
+# KEEPING SECRETS AWAY FROM USER CODE
+# ==========================================
+
+# User code only receives these variables. Anything else,
+# such as GEMINI_API_KEY, is never passed on.
+SAFE_ENV_NAMES = {
+    "PATH",
+    "PATHEXT",
+    "SYSTEMROOT",
+    "SYSTEMDRIVE",
+    "WINDIR",
+    "COMSPEC",
+    "TEMP",
+    "TMP",
+    "TMPDIR",
+    "HOME",
+    "USERPROFILE",
+    "HOMEDRIVE",
+    "HOMEPATH",
+    "APPDATA",
+    "LOCALAPPDATA",
+    "LANG",
+    "LC_ALL",
+}
+
+# Restricted account created in the Dockerfile.
+RUNNER_USER = "coderunner"
+
+
+def running_as_root():
+    return os.name != "nt" and os.geteuid() == 0
+
+
+def allow_runner(path):
+    """
+    Give the restricted account access to a temporary
+    file or folder. Only needed on the server.
+    """
+
+    if running_as_root():
+        shutil.chown(path, RUNNER_USER, RUNNER_USER)
+
+
+def isolation_options():
+    """
+    Build the subprocess options that keep user code away
+    from the server's secrets.
+
+    On the server, a clean environment is not enough: code
+    running as the same user could read the server's own
+    environment through /proc. So it runs as another user.
+    If that user is missing, this raises and nothing runs.
+    """
+
+    env = {
+        name: value
+        for name, value in os.environ.items()
+        if name.upper() in SAFE_ENV_NAMES
+    }
+
+    options = {
+        "env": env,
+        "cwd": tempfile.gettempdir(),
+    }
+
+    if running_as_root():
+
+        import pwd
+
+        account = pwd.getpwnam(RUNNER_USER)
+
+        env["HOME"] = account.pw_dir
+
+        options["user"] = account.pw_uid
+        options["group"] = account.pw_gid
+        options["extra_groups"] = []
+
+    return options
+
+
+# ==========================================
 # GENERAL PROCESS RUNNER
 # ==========================================
 
@@ -20,7 +101,8 @@ def run_process(command, timeout=5):
             command,
             capture_output=True,
             text=True,
-            timeout=timeout
+            timeout=timeout,
+            **isolation_options()
         )
 
         if result.returncode != 0:
@@ -78,6 +160,8 @@ def run_python_code(code: str):
             file.write(code)
             temp_file = file.name
 
+        allow_runner(temp_file)
+
         return run_process(
             [
                 sys.executable,
@@ -126,6 +210,8 @@ def run_javascript_code(code: str):
             file.write(code)
             temp_file = file.name
 
+        allow_runner(temp_file)
+
         return run_process(
             [
                 node_executable,
@@ -173,6 +259,8 @@ def run_typescript_code(code: str):
 
             file.write(code)
             temp_file = file.name
+
+        allow_runner(temp_file)
 
         return run_process(
             [
@@ -233,6 +321,8 @@ def run_java_code(code: str):
         ) as file:
 
             file.write(code)
+
+        allow_runner(temp_directory)
 
         # Compile Java
         compile_result = run_process(
@@ -403,6 +493,8 @@ def run_cpp_code(code: str):
         ) as file:
 
             file.write(code)
+
+        allow_runner(temp_dir)
 
         # Compile
         compile_result = run_process(
