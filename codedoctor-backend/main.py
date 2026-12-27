@@ -5,7 +5,7 @@ import time
 from typing import List, Any
 
 from dotenv import load_dotenv
-from fastapi import FastAPI, HTTPException
+from fastapi import Depends, FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
 from openai import (
     APIConnectionError,
@@ -16,6 +16,7 @@ from openai import (
 from pydantic import BaseModel, Field
 
 from executor import run_code
+from usage_limit import limit_ai_usage
 
 
 # ============================================================
@@ -1075,6 +1076,7 @@ def run(request: RunRequest):
 @app.post(
     "/analyze",
     response_model=DebugResponse,
+    dependencies=[Depends(limit_ai_usage)],
 )
 def analyze(request: DebugRequest):
 
@@ -1946,7 +1948,10 @@ IMPORTANT:
 # EVALUATE LEARNING MODE ANSWER
 # ============================================================
 
-@app.post("/evaluate-answer")
+@app.post(
+    "/evaluate-answer",
+    dependencies=[Depends(limit_ai_usage)],
+)
 def evaluate_answer(
     request: EvaluateAnswerRequest,
 ):
