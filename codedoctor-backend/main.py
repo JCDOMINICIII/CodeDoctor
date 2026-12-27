@@ -1,12 +1,18 @@
 import os
 import json
 import re
+import time
 from typing import List, Any
 
 from dotenv import load_dotenv
 from fastapi import FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
-from openai import OpenAI
+from openai import (
+    APIConnectionError,
+    APITimeoutError,
+    InternalServerError,
+    OpenAI,
+)
 from pydantic import BaseModel, Field
 
 from executor import run_code
@@ -26,9 +32,42 @@ if not GEMINI_API_KEY:
 client = OpenAI(
     api_key=GEMINI_API_KEY,
     base_url="https://generativelanguage.googleapis.com/v1beta/openai/",
+    # ask_ai() does its own retry within the time limit.
+    max_retries=0,
 )
 
-MODEL_NAME = "gemini-3.6-flash"
+MODEL_NAME = "gemini-3.5-flash-lite"
+
+# Longest a user waits for the AI, including the retry.
+AI_TIME_LIMIT_SECONDS = 30
+
+
+def ask_ai(messages, temperature):
+    """
+    Ask Gemini for a reply. A brief failure is retried once,
+    but the total wait never exceeds AI_TIME_LIMIT_SECONDS.
+    """
+
+    deadline = time.monotonic() + AI_TIME_LIMIT_SECONDS
+
+    def attempt():
+        return client.chat.completions.create(
+            model=MODEL_NAME,
+            messages=messages,
+            temperature=temperature,
+            timeout=max(1, deadline - time.monotonic()),
+        )
+
+    try:
+        return attempt()
+
+    except APITimeoutError:
+        # The time limit is already used up.
+        raise
+
+    except (APIConnectionError, InternalServerError):
+        time.sleep(1)
+        return attempt()
 
 
 # ============================================================
@@ -763,9 +802,8 @@ def friendly_ai_service_message(
         ),
 
         "timeout": (
-            "CodeDoctor successfully ran your code, "
-            "but the AI analysis service took too long "
-            "to respond."
+            "The AI took too long to respond. "
+            "Please try again."
         ),
 
         "unknown": (
@@ -1375,8 +1413,7 @@ IMPORTANT:
                 ),
             )
 
-        response = client.chat.completions.create(
-            model=MODEL_NAME,
+        response = ask_ai(
             messages=[
                 {
                     "role": "system",
@@ -1999,8 +2036,7 @@ Return ONLY valid JSON:
 
     try:
 
-        response = client.chat.completions.create(
-            model=MODEL_NAME,
+        response = ask_ai(
             messages=[
                 {
                     "role": "system",
