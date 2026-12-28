@@ -31,7 +31,8 @@ if not GEMINI_API_KEY:
     print("WARNING: GEMINI_API_KEY is not set.")
 
 client = OpenAI(
-    api_key=GEMINI_API_KEY,
+    # The client refuses to start without a key.
+    api_key=GEMINI_API_KEY or "not-configured",
     base_url="https://generativelanguage.googleapis.com/v1beta/openai/",
     # ask_ai() does its own retry within the time limit.
     max_retries=0,
@@ -119,6 +120,7 @@ class RunResponse(BaseModel):
     success: bool
     output: str
     error: str
+    diagnosis: str = ""
 
 
 class AlternativeSolution(BaseModel):
@@ -784,22 +786,19 @@ def friendly_ai_service_message(
 
     messages = {
         "quota_exceeded": (
-            "CodeDoctor successfully ran your code, "
-            "but the AI analysis service is temporarily "
+            "The AI analysis service is temporarily "
             "unavailable because its API quota has been "
             "exceeded."
         ),
 
         "authentication_error": (
-            "CodeDoctor successfully ran your code, "
-            "but the AI analysis service could not "
+            "The AI analysis service could not "
             "authenticate with its API."
         ),
 
         "service_unavailable": (
-            "CodeDoctor successfully ran your code, "
-            "but the AI analysis service is temporarily "
-            "unavailable."
+            "The AI analysis service is temporarily "
+            "unavailable. Please try again."
         ),
 
         "timeout": (
@@ -808,9 +807,8 @@ def friendly_ai_service_message(
         ),
 
         "unknown": (
-            "CodeDoctor successfully ran your code, "
-            "but the AI analysis service could not "
-            "complete the analysis."
+            "The AI analysis service could not "
+            "complete the analysis. Please try again."
         ),
     }
 
@@ -824,53 +822,36 @@ def friendly_ai_service_message(
 # EXECUTION / ERROR CLASSIFICATION
 # ============================================================
 
-def classify_execution_context(
-    runtime_error: str,
-    language: str,
-) -> str:
+# Problems with CodeDoctor's own setup, or a package it doesn't
+# have. Matched narrowly: a user's stack trace can easily contain
+# words such as "timeout" or "permission denied".
+ENVIRONMENT_SIGNALS = [
+    "required runtime or compiler was not found",
+    "is not installed or not available in path",
+    "msys2 bash was not found",
+    "command not found",
+    "modulenotfounderror",
+    "cannot find module",
+    "err_module_not_found",
+    "npm err",
+]
 
-    if not runtime_error:
-        return ""
+# What a compiler prints when code doesn't compile.
+COMPILER_PATTERNS = {
+    "java": r"\.java:\d+: error:",
+    "c++": (
+        r"\.cpp:\d+(:\d+)?: (fatal )?error:"
+        r"|undefined reference to"
+        r"|ld returned \d+ exit status"
+    ),
+    "typescript": r"transform failed with \d+ error",
+}
 
-    error = runtime_error.lower()
-
-    environment_signals = [
-        "command not found",
-        "not recognized as an internal",
-        "no such file or directory",
-        "permission denied",
-        "permissionerror",
-        "executable file not found",
-        "runtime environment",
-        "environment is unavailable",
-        "environment unavailable",
-        "cannot find module",
-        "module not found",
-        "modulenotfounderror",
-        "npm err",
-        "node_modules",
-        "executable not found",
-        "process exited",
-        "process was terminated",
-        "timeout",
-        "timed out",
-        "sandbox",
-        "working directory",
-        "interpreter not found",
-        "compiler not found",
-        "java not found",
-        "javac not found",
-        "g++ not found",
-        "node not found",
-        "python not found",
-    ]
-
-    for signal in environment_signals:
-
-        if signal in error:
-            return "Environment Error"
-
-    return ""
+SYNTAX_ERROR_NAMES = {
+    "SyntaxError",
+    "IndentationError",
+    "TabError",
+}
 
 
 def detect_runtime_diagnosis(
@@ -881,97 +862,44 @@ def detect_runtime_diagnosis(
     if not runtime_error:
         return ""
 
+    compiler_pattern = COMPILER_PATTERNS.get(language)
+
+    if compiler_pattern and re.search(
+        compiler_pattern,
+        runtime_error,
+        re.IGNORECASE,
+    ):
+        return "Compilation Error"
+
     error = runtime_error.lower()
 
-    environment = classify_execution_context(
-        runtime_error,
-        language,
-    )
+    if any(signal in error for signal in ENVIRONMENT_SIGNALS):
+        return "Environment Error"
 
-    if environment:
-        return environment
+    if language in {"python", "javascript", "typescript"}:
 
-    runtime_signals = [
-        "typeerror",
-        "referenceerror",
-        "rangeerror",
-        "urierror",
-        "evalerror",
-        "assignment to constant variable",
-        "is not defined",
-        "is not a function",
-        "cannot read properties",
-        "cannot set properties",
-        "undefined is not",
-        "uncaught",
-        "nameerror",
-        "valueerror",
-        "indexerror",
-        "keyerror",
-        "attributeerror",
-        "zerodivisionerror",
-        "filenotfounderror",
-        "importerror",
-        "runtimeerror",
-        "traceback",
-        "nullpointerexception",
-        "arrayindexoutofboundsexception",
-        "numberformatexception",
-        "arithmeticexception",
-        "classcastexception",
-        "illegalargumentexception",
-        "exception in thread",
-        "segmentation fault",
-        "core dumped",
-        "std::out_of_range",
-        "std::invalid_argument",
-    ]
+        # The error's name starts a line, e.g. "TypeError: ...".
+        names = re.findall(
+            r"^(?:Uncaught )?(?:\w+\.)*(\w+)(?: \[\w+\])?(?::|$)",
+            runtime_error,
+            re.MULTILINE,
+        )
 
-    for signal in runtime_signals:
+        names = [
+            name for name in names
+            if name.endswith(("Error", "Exception"))
+        ]
 
-        if signal in error:
-            return "Runtime Error"
+        if names:
 
-    compiler_signals = [
-        "syntaxerror",
-        "syntax error",
-        "compilation failed",
-        "compilation error",
-        "compile error",
-        "cannot find symbol",
-        "unexpected token",
-        "unexpected end",
-        "expected ';'",
-        "expected ')'",
-        "expected '}'",
-        "expected expression",
-        "parse error",
-        "parseerror",
-    ]
+            # Python prints the final error last, Node prints it first.
+            name = names[-1] if language == "python" else names[0]
 
-    for signal in compiler_signals:
+            if name in SYNTAX_ERROR_NAMES:
+                return "Syntax Error"
 
-        if signal in error:
-
-            if language in {
-                "java",
-                "c++",
-                "typescript",
-            }:
-                return "Compilation Error"
-
-            return "Syntax Error"
-
-    if "error:" in error:
-
-        if language in {
-            "java",
-            "c++",
-            "typescript",
-        }:
-            return "Compilation Error"
-
-        return "Syntax Error"
+            if name == "TypeError":
+                return "Type Error"
 
     return "Runtime Error"
 
@@ -1027,6 +955,8 @@ def run(request: RunRequest):
 
         if isinstance(result, dict):
 
+            error = str(result.get("error") or "")
+
             return RunResponse(
                 success=bool(
                     result.get(
@@ -1041,12 +971,10 @@ def run(request: RunRequest):
                     )
                     or ""
                 ),
-                error=str(
-                    result.get(
-                        "error",
-                        "",
-                    )
-                    or ""
+                error=error,
+                diagnosis=detect_runtime_diagnosis(
+                    error,
+                    language,
                 ),
             )
 
@@ -1179,6 +1107,17 @@ Environment problems include things such as:
 - unavailable runtime
 - sandbox/execution infrastructure failures
 - configuration failures
+
+If the error says execution timed out:
+- the user's program ran too long, usually because of a loop
+  that never ends. Find that loop and fix it.
+- this is NOT an environment problem.
+
+Programs run here without a keyboard. If the program failed
+because it asked for input (EOFError, NoSuchElementException):
+- explain that CodeDoctor cannot supply typed input yet.
+- do not claim that reading input is a mistake.
+- in fixed_code, use an example value in place of the input.
 
 If code executes successfully but produces output that
 clearly conflicts with the intended behavior:
@@ -1483,7 +1422,7 @@ IMPORTANT:
         if runtime_error:
 
             problem = (
-                "Your program produced a runtime error, "
+                "Your program produced an error, "
                 "but AI analysis is temporarily unavailable."
             )
 
