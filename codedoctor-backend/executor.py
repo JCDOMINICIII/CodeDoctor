@@ -1,9 +1,14 @@
+import glob
+import locale
+import os
+import queue
+import shutil
+import signal
 import subprocess
 import sys
 import tempfile
-import os
-import shutil
-import signal
+import threading
+import time
 
 
 # ==========================================
@@ -32,8 +37,39 @@ SAFE_ENV_NAMES = {
     "LC_ALL",
 }
 
-# Restricted account created in the Dockerfile.
-RUNNER_USER = "coderunner"
+# Restricted accounts created in the Dockerfile. Each program that
+# is running has one to itself, so programs can't touch each other
+# and everything an account is running can be stopped at once.
+RUNNER_USERS = ["coderunner1", "coderunner2"]
+
+
+# ==========================================
+# LIMITS
+# ==========================================
+
+# The server has 512 MB, and CodeDoctor itself needs about 80.
+MAX_MEMORY_MB = 200
+
+# Programs and threads one run may have at the same time.
+MAX_PROCESSES = 128
+
+MAX_FILE_BYTES = 20_000_000
+MAX_OUTPUT_BYTES = 100_000
+
+# How long to wait for another program to finish.
+MAX_WAIT_SECONDS = 15
+
+_free_users = queue.Queue()
+
+for _user in RUNNER_USERS:
+    _free_users.put(_user)
+
+# The account used by the current request.
+_current = threading.local()
+
+
+class ServerBusy(Exception):
+    """Too many programs are already running."""
 
 
 def running_as_root():
@@ -47,7 +83,7 @@ def allow_runner(path):
     """
 
     if running_as_root():
-        shutil.chown(path, RUNNER_USER, RUNNER_USER)
+        shutil.chown(path, _current.user, _current.user)
 
 
 def isolation_options():
@@ -76,15 +112,98 @@ def isolation_options():
 
         import pwd
 
-        account = pwd.getpwnam(RUNNER_USER)
+        account = pwd.getpwnam(_current.user)
 
-        env["HOME"] = account.pw_dir
+        env["HOME"] = tempfile.gettempdir()
 
         options["user"] = account.pw_uid
         options["group"] = account.pw_gid
         options["extra_groups"] = []
 
     return options
+
+
+def limited(command, options):
+    """Add the limits that Linux itself enforces."""
+
+    if "user" not in options:
+        return command
+
+    return [
+        "prlimit",
+        f"--nproc={MAX_PROCESSES}",
+        f"--fsize={MAX_FILE_BYTES}",
+        "--core=0",
+        "--",
+        *command
+    ]
+
+
+def running_programs(uid):
+    """Memory, in KB, of each program this account is running."""
+
+    programs = []
+
+    for path in glob.glob("/proc/[0-9]*/status"):
+
+        try:
+            with open(path, encoding="utf-8", errors="replace") as file:
+                status = dict(
+                    line.split(":", 1) for line in file if ":" in line
+                )
+
+            if (
+                int(status["Uid"].split()[0]) != uid
+                or status["State"].split()[0] in {"Z", "X"}
+            ):
+                continue
+
+            # Leaves out files such as shared libraries, which
+            # would be counted once for every program.
+            programs.append(sum(
+                int(status.get(name, "0").split()[0])
+                for name in ("RssAnon", "RssShmem")
+            ))
+
+        except (OSError, KeyError, ValueError):
+            # It finished while we were looking.
+            continue
+
+    return programs
+
+
+def remove_leftover_files():
+    """Delete files a program left in the shared folders."""
+
+    if not running_as_root():
+        return
+
+    import pwd
+
+    try:
+        uid = pwd.getpwnam(_current.user).pw_uid
+
+        for folder in {tempfile.gettempdir(), "/var/tmp", "/dev/shm"}:
+
+            if not os.path.isdir(folder):
+                continue
+
+            for entry in list(os.scandir(folder)):
+
+                try:
+                    if entry.stat(follow_symlinks=False).st_uid != uid:
+                        continue
+
+                    if entry.is_dir(follow_symlinks=False):
+                        shutil.rmtree(entry.path, ignore_errors=True)
+                    else:
+                        os.remove(entry.path)
+
+                except OSError:
+                    pass
+
+    except Exception as error:
+        print("CLEAN UP ERROR:", repr(error))
 
 
 # ==========================================
@@ -105,6 +224,9 @@ def describe_exit(returncode):
         if name == "SIGSEGV":
             name = "SIGSEGV, segmentation fault"
 
+        if name == "SIGKILL":
+            name = "SIGKILL, often because it used too much memory"
+
         return f"Your program crashed ({name})."
 
     return f"Your program stopped with exit code {returncode}."
@@ -116,7 +238,8 @@ def stop_program(process, options):
 
     On the server, even root may not stop another user's
     programs, so a small helper does it as the restricted
-    user. Never raises: the caller must always get a reply.
+    user: "kill -9 -1" means everything that user is running.
+    Never raises: the caller must always get a reply.
     """
 
     try:
@@ -133,20 +256,23 @@ def stop_program(process, options):
 
         elif "user" in options:
 
-            subprocess.run(
-                [
-                    sys.executable,
-                    "-I",
-                    "-S",
-                    "-c",
-                    "import os, sys; os.killpg(int(sys.argv[1]), 9)",
-                    str(process.pid)
-                ],
-                stdin=subprocess.DEVNULL,
-                capture_output=True,
-                timeout=5,
-                **options
-            )
+            # Repeated in case the program stops the helper first.
+            for _ in range(5):
+
+                subprocess.run(
+                    ["sh", "-c", "kill -9 -1"],
+                    stdin=subprocess.DEVNULL,
+                    capture_output=True,
+                    timeout=5,
+                    **options
+                )
+
+                if not running_programs(options["user"]):
+                    return
+
+                time.sleep(0.1)
+
+            print("STOP PROGRAM ERROR: something is still running")
 
         else:
 
@@ -160,6 +286,67 @@ def stop_program(process, options):
         print("STOP PROGRAM ERROR:", repr(error))
 
 
+def collect_output(stream, chunks, too_much):
+    """
+    Read what a program prints, up to the limit. Without one,
+    an endless print loop would fill the server's memory.
+    """
+
+    size = 0
+
+    try:
+        while chunk := os.read(stream.fileno(), 65536):
+
+            chunks.append(chunk[:MAX_OUTPUT_BYTES - size])
+            size += len(chunk)
+
+            if size > MAX_OUTPUT_BYTES:
+                too_much.set()
+                return
+
+    except (OSError, ValueError):
+        pass
+
+
+def wait_for(process, options, timeout, too_much):
+    """
+    Wait for a program to finish. Returns why it must be
+    stopped, or an empty string if it finished by itself.
+    """
+
+    deadline = time.monotonic() + timeout
+
+    while True:
+
+        try:
+            process.wait(timeout=0.1)
+            finished = True
+        except subprocess.TimeoutExpired:
+            finished = False
+
+        if too_much.is_set():
+            return (
+                "Your program printed too much. "
+                "It was stopped after "
+                f"{MAX_OUTPUT_BYTES:,} characters."
+            )
+
+        if finished:
+            return ""
+
+        if time.monotonic() >= deadline:
+            return "Execution timed out. Your code took too long to finish."
+
+        if (
+            "user" in options
+            and sum(running_programs(options["user"])) > MAX_MEMORY_MB * 1024
+        ):
+            return (
+                "Your program used too much memory. "
+                f"The limit is {MAX_MEMORY_MB} MB."
+            )
+
+
 def run_process(command, timeout=5):
     """
     Run a command in a separate process and capture
@@ -170,13 +357,12 @@ def run_process(command, timeout=5):
         options = isolation_options()
 
         process = subprocess.Popen(
-            command,
+            limited(command, options),
             # There is no keyboard: a program that asks for input
             # should fail right away instead of waiting.
             stdin=subprocess.DEVNULL,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
-            text=True,
             # Its own group, so it can be stopped with everything
             # it started. Has no effect on Windows.
             start_new_session=True,
@@ -197,24 +383,28 @@ def run_process(command, timeout=5):
             "error": str(error)
         }
 
+    too_much = threading.Event()
+    streams = [(process.stdout, []), (process.stderr, [])]
+
+    readers = [
+        threading.Thread(
+            target=collect_output,
+            args=(stream, chunks, too_much),
+            daemon=True
+        )
+        for stream, chunks in streams
+    ]
+
+    problem = ""
+
     try:
-        output, error_output = process.communicate(timeout=timeout)
+        for reader in readers:
+            reader.start()
 
-    except subprocess.TimeoutExpired:
-
-        return {
-            "success": False,
-            "output": "",
-            "error": "Execution timed out. Your code took too long to finish."
-        }
+        problem = wait_for(process, options, timeout, too_much)
 
     except Exception as error:
-
-        return {
-            "success": False,
-            "output": "",
-            "error": str(error)
-        }
+        problem = str(error)
 
     finally:
         # Also after a normal finish, in case the program
@@ -222,9 +412,36 @@ def run_process(command, timeout=5):
         stop_program(process, options)
 
         try:
-            process.communicate(timeout=5)
-        except Exception:
+            process.wait(timeout=5)
+        except subprocess.TimeoutExpired:
             pass
+
+        for reader, (stream, _) in zip(readers, streams):
+
+            if reader.ident:
+                reader.join(timeout=5)
+
+            if not reader.is_alive():
+                stream.close()
+
+    output, error_output = (
+        b"".join(chunks)
+        .decode(locale.getencoding(), "replace")
+        .replace("\r\n", "\n")
+        for _, chunks in streams
+    )
+
+    # It can finish before the last of its output is read.
+    if too_much.is_set() and not problem:
+        problem = "Your program printed too much."
+
+    if problem:
+        return {
+            "success": False,
+            # Enough to show what it was printing.
+            "output": output[:2000] if too_much.is_set() else "",
+            "error": problem
+        }
 
     if process.returncode != 0:
         return {
@@ -636,6 +853,22 @@ def run_cpp_code(code: str):
 # ==========================================
 
 def run_code(code: str, language: str):
+    """Run the code once an account is free, or raise ServerBusy."""
+
+    try:
+        _current.user = _free_users.get(timeout=MAX_WAIT_SECONDS)
+    except queue.Empty:
+        raise ServerBusy() from None
+
+    try:
+        return run_language(code, language)
+
+    finally:
+        remove_leftover_files()
+        _free_users.put(_current.user)
+
+
+def run_language(code: str, language: str):
 
     language = language.lower().strip()
 

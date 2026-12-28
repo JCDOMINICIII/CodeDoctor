@@ -1,6 +1,6 @@
 """
-Limits how often one visitor can use the AI, so nobody
-can use up the shared Gemini quota.
+Limits how often one visitor can use the AI and run code, so
+nobody can use up the shared Gemini quota or the server.
 
 Counts are kept in memory: they reset when the server
 restarts, and only work with a single server process.
@@ -14,16 +14,8 @@ import time
 from fastapi import HTTPException, Request
 
 
-MAX_PER_MINUTE = 5
-MAX_PER_DAY = 50
-
 MINUTE = 60
 DAY = 24 * 60 * 60
-
-# visitor -> times of their AI requests in the last day
-_requests = {}
-_lock = threading.Lock()
-
 
 def visitor_id(request: Request) -> str:
     # Set by Cloudflare, which sits in front of Render and
@@ -56,42 +48,59 @@ def _describe_wait(seconds: int) -> str:
     return f"{math.ceil(seconds / (60 * MINUTE))} hours"
 
 
-def limit_ai_usage(request: Request) -> None:
+class UsageLimit:
     """FastAPI dependency: allow the request or raise a 429."""
 
-    visitor = visitor_id(request)
-    now = time.monotonic()
+    def __init__(self, per_minute: int, per_day: int, what: str):
+        self.per_minute = per_minute
+        self.per_day = per_day
+        self.what = what
 
-    with _lock:
-        # Forget visitors who have been away for a day.
-        if len(_requests) > 1000:
-            for key in [k for k, v in _requests.items() if now - v[-1] >= DAY]:
-                del _requests[key]
+        # visitor -> times of their requests in the last day
+        self.requests = {}
+        self.lock = threading.Lock()
 
-        times = [t for t in _requests.get(visitor, []) if now - t < DAY]
+    def __call__(self, request: Request) -> None:
 
-        if len(times) >= MAX_PER_DAY:
-            wait = times[-MAX_PER_DAY] + DAY - now
-            reason = f"the limit of {MAX_PER_DAY} AI requests a day"
+        visitor = visitor_id(request)
+        now = time.monotonic()
 
-        elif (
-            len(times) >= MAX_PER_MINUTE
-            and now - times[-MAX_PER_MINUTE] < MINUTE
-        ):
-            wait = times[-MAX_PER_MINUTE] + MINUTE - now
-            reason = f"the limit of {MAX_PER_MINUTE} AI requests a minute"
+        with self.lock:
+            # Forget visitors who have been away for a day.
+            if len(self.requests) > 1000:
+                for key in [
+                    k for k, v in self.requests.items() if now - v[-1] >= DAY
+                ]:
+                    del self.requests[key]
 
-        else:
-            _requests[visitor] = times + [now]
-            return
+            times = [t for t in self.requests.get(visitor, []) if now - t < DAY]
 
-    wait = max(1, math.ceil(wait))
+            if len(times) >= self.per_day:
+                wait = times[-self.per_day] + DAY - now
+                reason = f"{self.per_day} {self.what} a day"
 
-    raise HTTPException(
-        status_code=429,
-        detail=(
-            f"You've reached {reason}. "
-            f"Please try again in {_describe_wait(wait)}."
-        ),
-        headers={"Retry-After": str(wait)},
-    )
+            elif (
+                len(times) >= self.per_minute
+                and now - times[-self.per_minute] < MINUTE
+            ):
+                wait = times[-self.per_minute] + MINUTE - now
+                reason = f"{self.per_minute} {self.what} a minute"
+
+            else:
+                self.requests[visitor] = times + [now]
+                return
+
+        wait = max(1, math.ceil(wait))
+
+        raise HTTPException(
+            status_code=429,
+            detail=(
+                f"You've reached the limit of {reason}. "
+                f"Please try again in {_describe_wait(wait)}."
+            ),
+            headers={"Retry-After": str(wait)},
+        )
+
+
+limit_ai_usage = UsageLimit(5, 50, "AI requests")
+limit_runs = UsageLimit(10, 300, "code runs")
