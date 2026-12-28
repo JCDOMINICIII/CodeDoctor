@@ -3,6 +3,7 @@ import sys
 import tempfile
 import os
 import shutil
+import signal
 
 
 # ==========================================
@@ -90,6 +91,75 @@ def isolation_options():
 # GENERAL PROCESS RUNNER
 # ==========================================
 
+def describe_exit(returncode):
+    """Explain a failed program that printed no error itself."""
+
+    # Linux reports a crash as a negative signal number.
+    if returncode < 0:
+
+        try:
+            name = signal.Signals(-returncode).name
+        except ValueError:
+            name = f"signal {-returncode}"
+
+        if name == "SIGSEGV":
+            name = "SIGSEGV, segmentation fault"
+
+        return f"Your program crashed ({name})."
+
+    return f"Your program stopped with exit code {returncode}."
+
+
+def stop_program(process, options):
+    """
+    Stop a program and everything it started.
+
+    On the server, even root may not stop another user's
+    programs, so a small helper does it as the restricted
+    user. Never raises: the caller must always get a reply.
+    """
+
+    try:
+
+        if os.name == "nt":
+
+            if process.poll() is None:
+
+                subprocess.run(
+                    ["taskkill", "/F", "/T", "/PID", str(process.pid)],
+                    capture_output=True,
+                    timeout=5
+                )
+
+        elif "user" in options:
+
+            subprocess.run(
+                [
+                    sys.executable,
+                    "-I",
+                    "-S",
+                    "-c",
+                    "import os, sys; os.killpg(int(sys.argv[1]), 9)",
+                    str(process.pid)
+                ],
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                timeout=5,
+                **options
+            )
+
+        else:
+
+            os.killpg(process.pid, signal.SIGKILL)
+
+    except ProcessLookupError:
+        # Everything had already finished.
+        pass
+
+    except Exception as error:
+        print("STOP PROGRAM ERROR:", repr(error))
+
+
 def run_process(command, timeout=5):
     """
     Run a command in a separate process and capture
@@ -97,33 +167,21 @@ def run_process(command, timeout=5):
     """
 
     try:
-        result = subprocess.run(
+        options = isolation_options()
+
+        process = subprocess.Popen(
             command,
-            capture_output=True,
+            # There is no keyboard: a program that asks for input
+            # should fail right away instead of waiting.
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
             text=True,
-            timeout=timeout,
-            **isolation_options()
+            # Its own group, so it can be stopped with everything
+            # it started. Has no effect on Windows.
+            start_new_session=True,
+            **options
         )
-
-        if result.returncode != 0:
-            return {
-                "success": False,
-                "output": result.stdout,
-                "error": result.stderr
-            }
-
-        return {
-            "success": True,
-            "output": result.stdout,
-            "error": ""
-        }
-
-    except subprocess.TimeoutExpired:
-        return {
-            "success": False,
-            "output": "",
-            "error": "Execution timed out. Your code took too long to finish."
-        }
 
     except FileNotFoundError:
         return {
@@ -138,6 +196,52 @@ def run_process(command, timeout=5):
             "output": "",
             "error": str(error)
         }
+
+    try:
+        output, error_output = process.communicate(timeout=timeout)
+
+    except subprocess.TimeoutExpired:
+
+        return {
+            "success": False,
+            "output": "",
+            "error": "Execution timed out. Your code took too long to finish."
+        }
+
+    except Exception as error:
+
+        return {
+            "success": False,
+            "output": "",
+            "error": str(error)
+        }
+
+    finally:
+        # Also after a normal finish, in case the program
+        # left something running in the background.
+        stop_program(process, options)
+
+        try:
+            process.communicate(timeout=5)
+        except Exception:
+            pass
+
+    if process.returncode != 0:
+        return {
+            "success": False,
+            "output": output,
+            "error": (
+                error_output
+                if error_output.strip()
+                else describe_exit(process.returncode)
+            )
+        }
+
+    return {
+        "success": True,
+        "output": output,
+        "error": ""
+    }
 
 
 # ==========================================

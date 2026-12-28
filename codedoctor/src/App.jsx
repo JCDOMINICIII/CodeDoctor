@@ -5,6 +5,14 @@ const BACKEND_URL = import.meta.env.DEV
   ? 'http://127.0.0.1:8000'
   : 'https://codedoctor-backend-docker.onrender.com';
 
+const SUPPORTED_LANGUAGES = [
+  'javascript',
+  'python',
+  'typescript',
+  'java',
+  'c++',
+];
+
 // ==========================================
 // CONCEPT NORMALIZATION
 // ==========================================
@@ -332,6 +340,15 @@ const normalizeAnalysisStatus = (status) => {
   return 'complete';
 };
 
+// Turns the browser's own "Failed to fetch" into something useful.
+const describeRequestError = (error, fallback) => {
+  if (error instanceof TypeError) {
+    return "CodeDoctor couldn't reach its server. It may be waking up, so please try again in a minute.";
+  }
+
+  return error.message || fallback;
+};
+
 const hasRuntimeEvidence = (runResult) => {
   return Boolean(
     runResult &&
@@ -352,7 +369,15 @@ function App() {
   // ==========================================
 
   const [code, setCode] = useState('');
-  const [language, setLanguage] = useState('javascript');
+  const [language, setLanguage] = useState(() => {
+    const savedLanguage = localStorage.getItem(
+      'codedoctor-language'
+    );
+
+    return SUPPORTED_LANGUAGES.includes(savedLanguage)
+      ? savedLanguage
+      : 'javascript';
+  });
 
   const [isDebugging, setIsDebugging] = useState(false);
   const [result, setResult] = useState(null);
@@ -503,6 +528,17 @@ function App() {
   }, [theme]);
 
   // ==========================================
+  // REMEMBER LANGUAGE
+  // ==========================================
+
+  useEffect(() => {
+    localStorage.setItem(
+      'codedoctor-language',
+      language
+    );
+  }, [language]);
+
+  // ==========================================
   // HISTORY MIGRATION
   // ==========================================
 
@@ -624,6 +660,14 @@ function App() {
       return;
     }
 
+    // If the code never ran, there is no evidence to use.
+    const runEvidence =
+      runResult?.didNotRun
+        ? null
+        : runResult;
+
+    let usageLimitReached = false;
+
     setIsDebugging(true);
     setResult(null);
     setShowFix(false);
@@ -647,9 +691,9 @@ function App() {
             language,
             explanationLevel,
             runtimeOutput:
-              runResult?.output || '',
+              runEvidence?.output || '',
             runtimeError:
-              runResult?.error || '',
+              runEvidence?.error || '',
           }),
         }
       );
@@ -663,6 +707,9 @@ function App() {
       }
 
       if (!response.ok) {
+        usageLimitReached =
+          response.status === 429;
+
         throw new Error(
           data?.detail ||
           data?.message ||
@@ -682,7 +729,7 @@ function App() {
         problem:
           data?.problem ||
           (
-            runResult?.error
+            runEvidence?.error
               ? 'The program produced a runtime or compiler error.'
               : 'CodeDoctor could not provide a detailed diagnosis.'
           ),
@@ -713,7 +760,7 @@ function App() {
           normalizeDiagnosisType(
             data?.diagnosisType ||
             (
-              runResult?.error
+              runEvidence?.error
                 ? 'runtime_error'
                 : 'unknown'
             )
@@ -727,8 +774,8 @@ function App() {
 
         evidence:
           data?.evidence ||
-          runResult?.error ||
-          runResult?.output ||
+          runEvidence?.error ||
+          runEvidence?.output ||
           '',
 
         debugSteps:
@@ -770,8 +817,8 @@ function App() {
 
         actualBehavior:
           data?.actualBehavior ||
-          runResult?.error ||
-          runResult?.output ||
+          runEvidence?.error ||
+          runEvidence?.output ||
           '',
 
         changeExplanation:
@@ -797,65 +844,16 @@ function App() {
       };
 
       /*
-       * The execution result is more authoritative than
-       * an AI classification. If the actual program produced
-       * a runtime/compiler error, don't allow an AI service
-       * problem to overwrite that diagnosis.
+       * The server already bases its diagnosis on the actual
+       * error, so only the evidence is filled in here.
        */
       if (
-        runResult &&
-        !runResult.success &&
-        runResult.error
+        runEvidence &&
+        !runEvidence.success &&
+        runEvidence.error
       ) {
         const runtimeErrorText =
-          runResult.error;
-
-        const normalizedRuntimeError =
-          runtimeErrorText.toLowerCase();
-
-        let runtimeDiagnosis =
-          'runtime_error';
-
-        if (
-          normalizedRuntimeError.includes(
-            'syntaxerror'
-          ) ||
-          normalizedRuntimeError.includes(
-            'syntax error'
-          ) ||
-          normalizedRuntimeError.includes(
-            'parse error'
-          )
-        ) {
-          runtimeDiagnosis =
-            'syntax_error';
-        } else if (
-          normalizedRuntimeError.includes(
-            'typeerror'
-          ) ||
-          normalizedRuntimeError.includes(
-            'type error'
-          )
-        ) {
-          runtimeDiagnosis =
-            'type_error';
-        } else if (
-          normalizedRuntimeError.includes(
-            'compilation'
-          ) ||
-          normalizedRuntimeError.includes(
-            'compiler'
-          ) ||
-          normalizedRuntimeError.includes(
-            'cannot find symbol'
-          )
-        ) {
-          runtimeDiagnosis =
-            'compilation_error';
-        }
-
-        analysisResult.diagnosisType =
-          runtimeDiagnosis;
+          runEvidence.error;
 
         analysisResult.evidence =
           runtimeErrorText;
@@ -916,28 +914,29 @@ function App() {
        * Preserve actual runtime evidence if we have it.
        */
       const runtimeFailure =
-        runResult &&
-        !runResult.success &&
-        runResult.error;
+        runEvidence &&
+        !runEvidence.success &&
+        runEvidence.error;
 
       const fallbackDiagnosis =
         runtimeFailure
           ? normalizeDiagnosisType(
-              runResult.error
-                .toLowerCase()
-                .includes('typeerror')
-                ? 'type_error'
-                : runResult.error
-                    .toLowerCase()
-                    .includes('syntaxerror')
-                  ? 'syntax_error'
-                  : 'runtime_error'
+              runEvidence.diagnosis ||
+              'runtime_error'
             )
           : 'unknown';
 
+      const errorMessage =
+        describeRequestError(
+          error,
+          'The AI analysis service is temporarily unavailable.'
+        );
+
       const unavailableResult = {
         problem:
-          runtimeFailure
+          usageLimitReached
+            ? "You've reached the AI usage limit for now."
+            : runtimeFailure
             ? 'Your code produced an execution error, but the AI analysis service is currently unavailable.'
             : 'CodeDoctor could not complete the AI analysis.',
 
@@ -969,11 +968,8 @@ function App() {
 
         evidence:
           runtimeFailure
-            ? runResult.error
-            : (
-                error.message ||
-                'No AI service response.'
-              ),
+            ? runEvidence.error
+            : errorMessage,
 
         debugSteps: [],
 
@@ -991,7 +987,7 @@ function App() {
 
         actualBehavior:
           runtimeFailure
-            ? runResult.error
+            ? runEvidence.error
             : '',
 
         changeExplanation: '',
@@ -1004,11 +1000,12 @@ function App() {
         analysisStatus: 'unavailable',
 
         analysisErrorType:
-          'connection_error',
+          usageLimitReached
+            ? 'usage_limit'
+            : 'connection_error',
 
         analysisErrorMessage:
-          error.message ||
-          'The AI analysis service is temporarily unavailable.',
+          errorMessage,
 
         retryAfterSeconds: 0,
       };
@@ -1077,10 +1074,12 @@ function App() {
 
       setRunResult({
         success: false,
+        didNotRun: true,
         output: '',
-        error:
-          error.message ||
-          'Something went wrong while running your code.',
+        error: describeRequestError(
+          error,
+          'Something went wrong while running your code.'
+        ),
       });
     } finally {
       setIsRunning(false);
@@ -1273,9 +1272,10 @@ function App() {
         result: 'ERROR',
         score: 0,
 
-        feedback:
-          error.message ||
-          'CodeDoctor could not evaluate your answer right now.',
+        feedback: describeRequestError(
+          error,
+          'CodeDoctor could not evaluate your answer right now.'
+        ),
 
         hint:
           'Try checking your reasoning against the problem CodeDoctor identified.',
@@ -1430,7 +1430,7 @@ function App() {
     setShowFix(false);
 
     setLearningAnswer('');
-    setHasAttemptedAnswer(false);
+    setHasAttemptedAnswer(Boolean(item.answerResult));
     setIsEvaluatingAnswer(false);
 
     if (item.answerResult) {
@@ -2109,7 +2109,12 @@ function App() {
                   <span className="analysis-label">
                     {runResult.success
                       ? '✅ OUTPUT'
-                      : '❌ RUNTIME ERROR'}
+                      : runResult.didNotRun
+                        ? "⚠️ YOUR CODE DIDN'T RUN"
+                        : `❌ ${(
+                            runResult.diagnosis ||
+                            'Error'
+                          ).toUpperCase()}`}
                   </span>
 
                   <pre className="fixed-code">
@@ -2149,17 +2154,23 @@ function App() {
 
                 )}
 
-                {!runResult.success && (
+                {!runResult.success &&
+                  !runResult.didNotRun &&
+                  !result && (
 
                   <div className="analysis-section">
 
                     <span className="analysis-label">
-                      🩺 ANALYSIS COMPLETE
+                      🔴 EXECUTION STATUS
                     </span>
 
                     <p>
-                      CodeDoctor reproduced the runtime error and used the
-                      actual error output as evidence to identify the problem.
+                      Your code stopped with the error above.
+                      Click{' '}
+                      <strong>
+                        Debug Code
+                      </strong>{' '}
+                      to find out why and how to fix it.
                     </p>
 
                   </div>
@@ -2279,14 +2290,11 @@ function App() {
                   <div className="analysis-section">
 
                     <span className="analysis-label">
-                      ⚠️ AI SERVICE UNAVAILABLE
+                      {result.analysisErrorType ===
+                      'usage_limit'
+                        ? '⏳ USAGE LIMIT REACHED'
+                        : '⚠️ AI ANALYSIS UNAVAILABLE'}
                     </span>
-
-                    <p>
-                      CodeDoctor was able to inspect
-                      your program, but the AI analysis
-                      service is temporarily unavailable.
-                    </p>
 
                     {result.analysisErrorMessage && (
                       <p>
