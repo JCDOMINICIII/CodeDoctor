@@ -340,9 +340,18 @@ def run_javascript_code(code: str):
 
 def run_typescript_code(code: str):
 
+    # Installed in the Dockerfile. Elsewhere, npx downloads it,
+    # which is slower.
+    tsx_executable = shutil.which("tsx")
     npx_executable = shutil.which("npx")
 
-    if not npx_executable:
+    if tsx_executable:
+        tsx_command = [tsx_executable]
+
+    elif npx_executable:
+        tsx_command = [npx_executable, "--yes", "tsx"]
+
+    else:
 
         return {
             "success": False,
@@ -368,9 +377,7 @@ def run_typescript_code(code: str):
 
         return run_process(
             [
-                npx_executable,
-                "--yes",
-                "tsx",
+                *tsx_command,
                 temp_file
             ],
             timeout=30
