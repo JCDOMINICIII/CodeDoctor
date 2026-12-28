@@ -15,8 +15,8 @@ from openai import (
 )
 from pydantic import BaseModel, Field
 
-from executor import run_code
-from usage_limit import limit_ai_usage
+from executor import ServerBusy, run_code
+from usage_limit import limit_ai_usage, limit_runs
 
 
 # ============================================================
@@ -925,6 +925,7 @@ def root():
 @app.post(
     "/run",
     response_model=RunResponse,
+    dependencies=[Depends(limit_runs)],
 )
 def run(request: RunRequest):
 
@@ -982,6 +983,16 @@ def run(request: RunRequest):
             success=True,
             output=str(result),
             error="",
+        )
+
+    except ServerBusy:
+
+        raise HTTPException(
+            status_code=503,
+            detail=(
+                "CodeDoctor is busy running other people's code. "
+                "Please try again in a few seconds."
+            ),
         )
 
     except Exception as exc:
@@ -1111,6 +1122,12 @@ Environment problems include things such as:
 If the error says execution timed out:
 - the user's program ran too long, usually because of a loop
   that never ends. Find that loop and fix it.
+- this is NOT an environment problem.
+
+If the error says the program used too much memory or printed
+too much:
+- look for a loop or recursion that never ends, or data that
+  grows without a limit, and fix it.
 - this is NOT an environment problem.
 
 Programs run here without a keyboard. If the program failed

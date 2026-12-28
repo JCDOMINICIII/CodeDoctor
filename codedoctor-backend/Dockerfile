@@ -11,8 +11,12 @@ RUN apt-get update && apt-get install -y \
 # Runs TypeScript (see executor.py)
 RUN npm install -g tsx@4.23.16
 
-# Restricted account that runs user-submitted code (see executor.py)
-RUN useradd --create-home --shell /usr/sbin/nologin coderunner
+# Restricted accounts that run user-submitted code (see executor.py).
+# The numbers are unusual on purpose: Linux counts an account's programs
+# across the whole machine, which is shared with other Render customers.
+RUN useradd --uid 48701 --no-create-home --shell /usr/sbin/nologin coderunner1 \
+    && useradd --uid 48702 --no-create-home --shell /usr/sbin/nologin coderunner2 \
+    && prlimit --version
 
 WORKDIR /app
 
